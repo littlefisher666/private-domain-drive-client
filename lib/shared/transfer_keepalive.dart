@@ -21,13 +21,17 @@ abstract class TransferKeepaliveService {
 }
 
 /// 传输队列进度摘要：剩余任务数（进行中 + 等待中）、当前批次已完成/
-/// 总任务数与按文件数计的本批次完成百分比。
+/// 总任务数与按文件数计的本批次完成百分比；附本批次字节口径进度与
+/// 运行中任务汇总速度，供通知做数量/字节双视角展示。
 class TransferProgressSummary {
   const TransferProgressSummary({
     required this.remainingCount,
     required this.completedCount,
     required this.totalCount,
     required this.percent,
+    this.transferredBytes = 0,
+    this.totalBytes = 0,
+    this.bytesPerSecond = 0,
   });
 
   final int remainingCount;
@@ -35,17 +39,99 @@ class TransferProgressSummary {
   final int totalCount;
   final int percent;
 
+  /// 本批次已传输字节：已结算任务字节 + 运行中任务当前已传输字节。
+  final int transferredBytes;
+
+  /// 本批次已登记的任务总字节；存在未知大小任务时不计入，可能偏小。
+  final int totalBytes;
+
+  /// 运行中任务速度汇总（字节/秒），无运行中任务或暂无速率时为 0。
+  final double bytesPerSecond;
+
+  /// 字节口径完成百分比；总字节不可知（0）时回退按文件数计的百分比。
+  int get bytePercent {
+    if (totalBytes <= 0) return percent;
+    return ((transferredBytes / totalBytes) * 100).round().clamp(0, 100);
+  }
+
   @override
   bool operator ==(Object other) =>
       other is TransferProgressSummary &&
       other.remainingCount == remainingCount &&
       other.completedCount == completedCount &&
       other.totalCount == totalCount &&
-      other.percent == percent;
+      other.percent == percent &&
+      other.transferredBytes == transferredBytes &&
+      other.totalBytes == totalBytes &&
+      other.bytesPerSecond == bytesPerSecond;
 
   @override
-  int get hashCode => Object.hash(remainingCount, completedCount, totalCount, percent);
+  int get hashCode => Object.hash(remainingCount, completedCount, totalCount,
+      percent, transferredBytes, totalBytes, bytesPerSecond);
 }
+
+/// 胶囊短文本轮换周期：每个视角各展示约 4 秒。
+const Duration transferCapsuleRotationPeriod = Duration(seconds: 4);
+
+/// 胶囊短文本轮换：按 [epochMs]（任意单调毫秒时钟，如墙钟）与轮换周期
+/// 在 [views] 间循环。胶囊区域宽度由系统模板固定，单段文本必须足够短，
+/// 因此数量、字节、速度各占一个视角轮换展示，而不是拼接在同一段里。
+String transferCapsuleText(
+  List<String> views,
+  int epochMs, {
+  Duration period = transferCapsuleRotationPeriod,
+}) {
+  if (views.isEmpty) return '';
+  final periodMs = period.inMilliseconds;
+  if (periodMs <= 0) return views.first;
+  return views[(epochMs ~/ periodMs) % views.length];
+}
+
+/// 紧凑字节文案（通知场景无空格分隔，与传输中心展示格式区分）：
+/// 1023B → `1023B`、523KB → `523KB`、12.5MB → `12.5MB`、8.5GB → `8.5GB`。
+String formatKeepaliveBytes(int bytes) {
+  if (bytes < 1024) return '${bytes}B';
+  final kb = bytes / 1024;
+  if (kb < 1024) return '${_compactUnit(kb)}KB';
+  final mb = kb / 1024;
+  if (mb < 1024) return '${_compactUnit(mb)}MB';
+  return '${_compactUnit(mb / 1024)}GB';
+}
+
+/// 汇总速度文案；无有效速度（0 或负数）时返回 null，由调用方决定省略。
+String? formatKeepaliveSpeed(double bytesPerSecond) {
+  if (bytesPerSecond <= 0) return null;
+  return '${formatKeepaliveBytes(bytesPerSecond.round())}/s';
+}
+
+String _compactUnit(double value) =>
+    value >= 100 ? value.round().toString() : value.toStringAsFixed(1);
+
+/// 通知栏正文：数量、字节与速度全量展示（如
+/// `已完成 3/8 · 1.2GB/8.5GB · 12.5MB/s`）。
+String transferNotificationText(TransferProgressSummary summary) {
+  final buffer =
+      StringBuffer('已完成 ${summary.completedCount}/${summary.totalCount}');
+  if (summary.totalBytes > 0) {
+    buffer.write(
+        ' · ${formatKeepaliveBytes(summary.transferredBytes)}/${formatKeepaliveBytes(summary.totalBytes)}');
+  }
+  final speed = formatKeepaliveSpeed(summary.bytesPerSecond);
+  if (speed != null) buffer.write(' · $speed');
+  return buffer.toString();
+}
+
+/// 胶囊数量视角：`3/8`（不含速度，保证在胶囊窄区域内完整显示）。
+String transferCapsuleCountView(TransferProgressSummary summary) =>
+    '${summary.completedCount}/${summary.totalCount}';
+
+/// 胶囊字节视角：`45%`（字节口径不可知时回退数量口径百分比）。
+String transferCapsuleByteView(TransferProgressSummary summary) =>
+    '${summary.bytePercent}%';
+
+/// 胶囊速度视角：`12.5MB/s`；无有效速度时返回 null（不参与轮换）。
+String? transferCapsuleSpeedView(TransferProgressSummary summary) =>
+    formatKeepaliveSpeed(summary.bytesPerSecond);
 
 /// 非 Android 平台的空实现，macOS 传输行为不受任何影响。
 class NoopTransferKeepaliveService extends TransferKeepaliveService {
@@ -118,18 +204,34 @@ class AndroidTransferKeepaliveService extends TransferKeepaliveService {
   Future<void> sync({required bool active, TransferProgressSummary? summary}) async {
     try {
       if (active) {
+        // 通知内容三件套：正文（数量+字节+速度全量）、胶囊轮换短文本、
+        // 字节口径进度百分比。胶囊窄区域放不下拼接文案，短文本按
+        // 数量/字节/速度三视角轮换（速度不可用时回退双视角）。
+        final text = summary != null
+            ? transferNotificationText(summary)
+            : '正在传输';
+        final short = summary != null
+            ? transferCapsuleText(
+                <String>[
+                  transferCapsuleCountView(summary),
+                  transferCapsuleByteView(summary),
+                  if (transferCapsuleSpeedView(summary)
+                      case final String speed)
+                    speed,
+                ],
+                DateTime.now().millisecondsSinceEpoch,
+              )
+            : text;
         final payload = <String, Object?>{
-          'completed': summary?.completedCount ?? 0,
-          'total': summary?.totalCount ?? 0,
-          'percent': summary?.percent ?? 0,
+          'text': text,
+          'short': short,
+          'progress': summary?.bytePercent ?? 0,
         };
         if (!_serviceRunning) {
           await _channel.invokeMethod<void>('start', payload);
           _serviceRunning = true;
           _throttle.reset();
-        } else if (summary != null &&
-            _throttle.shouldUpdate(
-                '${summary.completedCount}/${summary.totalCount}:${summary.percent}')) {
+        } else if (summary != null && _throttle.shouldUpdate('$short|$text')) {
           await _channel.invokeMethod<void>('update', payload);
         }
       } else if (_serviceRunning) {

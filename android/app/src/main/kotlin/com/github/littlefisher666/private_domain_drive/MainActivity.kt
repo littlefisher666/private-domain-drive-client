@@ -156,17 +156,17 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "start" -> {
-                        val completed = call.argument<Number>("completed")?.toInt() ?: 0
-                        val total = call.argument<Number>("total")?.toInt() ?: 0
-                        val percent = call.argument<Number>("percent")?.toInt() ?: 0
-                        TransferKeepaliveService.start(this, completed, total, percent)
+                        val text = call.argument<String>("text").orEmpty()
+                        val short = call.argument<String>("short").orEmpty()
+                        val progress = call.argument<Number>("progress")?.toInt() ?: 0
+                        TransferKeepaliveService.start(this, text, short, progress)
                         result.success(null)
                     }
                     "update" -> {
-                        val completed = call.argument<Number>("completed")?.toInt() ?: 0
-                        val total = call.argument<Number>("total")?.toInt() ?: 0
-                        val percent = call.argument<Number>("percent")?.toInt() ?: 0
-                        TransferKeepaliveService.update(completed, total, percent)
+                        val text = call.argument<String>("text").orEmpty()
+                        val short = call.argument<String>("short").orEmpty()
+                        val progress = call.argument<Number>("progress")?.toInt() ?: 0
+                        TransferKeepaliveService.update(text, short, progress)
                         result.success(null)
                     }
                     "stop" -> {

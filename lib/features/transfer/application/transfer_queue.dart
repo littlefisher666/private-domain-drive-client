@@ -124,6 +124,14 @@ class TransferQueue {
   int _keepaliveBatchTotal = 0;
   int _keepaliveBatchCompleted = 0;
 
+  /// 字节口径账本：任务进入运行/等待集合时按 `totalBytes` 登记总量，
+  /// 离开集合（到达终态）时结算。成功任务按登记大小记满，失败/取消
+  /// 任务按已传输字节结算，供通知做字节口径进度展示。与文件数计数
+  /// 口径独立按成员差量对账，单次突变同时含新增与结算时依然正确。
+  final Map<String, int> _keepaliveByteCountedSizes = <String, int>{};
+  int _keepaliveBatchTotalBytes = 0;
+  int _keepaliveBatchCompletedBytes = 0;
+
   // ---------- 状态读取 ----------
 
   List<TransferTask> get tasks => tasksListenable.value;
@@ -491,7 +499,9 @@ class TransferQueue {
       if (!_transferKeepaliveActive) {
         _keepaliveBatchTotal = 0;
         _keepaliveBatchCompleted = 0;
+        _resetKeepaliveByteLedger();
       }
+      _reconcileKeepaliveByteLedger();
       final settled = _keepaliveBatchTotal - _keepaliveBatchCompleted;
       if (remaining > settled) {
         _keepaliveBatchTotal += remaining - settled;
@@ -501,6 +511,7 @@ class TransferQueue {
     } else {
       _keepaliveBatchTotal = 0;
       _keepaliveBatchCompleted = 0;
+      _resetKeepaliveByteLedger();
     }
     _transferKeepaliveActive = active;
     unawaited(_transferKeepalive.sync(
@@ -509,17 +520,68 @@ class TransferQueue {
     ));
   }
 
+  /// 重置字节账本（批次从空闲转活跃或回到空闲时调用）。
+  void _resetKeepaliveByteLedger() {
+    _keepaliveByteCountedSizes.clear();
+    _keepaliveBatchTotalBytes = 0;
+    _keepaliveBatchCompletedBytes = 0;
+  }
+
+  /// 按成员差量对账字节账本：新进入运行/等待集合的任务登记总字节，
+  /// 离开集合（到达终态或被移除）的已登记任务结算。成功任务按登记
+  /// 大小结满（终态前的进度上报粒度不影响口径），失败/取消任务按
+  /// 已传输字节结算。
+  void _reconcileKeepaliveByteLedger() {
+    final activeIds = <String>{
+      ..._runningTransferIds,
+      ..._pendingTransferIds,
+    };
+    final taskById = <String, TransferTask>{
+      for (final task in tasksListenable.value) task.id: task,
+    };
+    for (final id in activeIds) {
+      if (_keepaliveByteCountedSizes.containsKey(id)) continue;
+      final totalBytes = taskById[id]?.totalBytes ?? 0;
+      _keepaliveByteCountedSizes[id] = totalBytes;
+      _keepaliveBatchTotalBytes += totalBytes;
+    }
+    if (_keepaliveByteCountedSizes.isEmpty) return;
+    final settledIds = _keepaliveByteCountedSizes.keys
+        .where((id) => !activeIds.contains(id))
+        .toList(growable: false);
+    for (final id in settledIds) {
+      final registeredBytes = _keepaliveByteCountedSizes.remove(id) ?? 0;
+      final task = taskById[id];
+      _keepaliveBatchCompletedBytes += task == null
+          ? 0
+          : task.status == TransferTaskStatus.success
+              ? registeredBytes
+              : task.transferredBytes;
+    }
+  }
+
   /// 进度摘要复用传输中心统计口径：剩余任务数（进行中 + 等待中）、
-  /// 批次已完成/总任务数，百分比为本批次按文件数计的完成比例。
+  /// 批次已完成/总任务数，百分比为本批次按文件数计的完成比例；
+  /// 字节与速度字段供通知做数量/字节双视角展示。
   TransferProgressSummary _transferProgressSummary(int remaining) {
     final total = _keepaliveBatchTotal;
     final completed = _keepaliveBatchCompleted.clamp(0, total);
     final percent = total > 0 ? (completed / total * 100).round().clamp(0, 100) : 0;
+    var runningTransferred = 0;
+    var runningSpeed = 0.0;
+    for (final task in tasksListenable.value) {
+      if (!_runningTransferIds.contains(task.id)) continue;
+      runningTransferred += task.transferredBytes;
+      runningSpeed += task.bytesPerSecond ?? 0;
+    }
     return TransferProgressSummary(
       remainingCount: remaining,
       completedCount: completed,
       totalCount: total,
       percent: percent,
+      transferredBytes: _keepaliveBatchCompletedBytes + runningTransferred,
+      totalBytes: _keepaliveBatchTotalBytes,
+      bytesPerSecond: runningSpeed,
     );
   }
 

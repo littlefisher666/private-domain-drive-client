@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ic_launcher_background">#061A3C</color>
+    <!-- 与 lib/app/theme/app_theme.dart 光亮主题 primary(#2563EB) 对齐，
+         供传输保活通知 setColor 着色（ColorOS 流体云胶囊可能据此给图标着色）。 -->
+    <color name="transfer_notification_accent">#2563EB</color>
 </resources>

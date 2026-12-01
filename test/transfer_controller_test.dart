@@ -47,7 +47,13 @@ void main() {
       expect(keepalive.calls.first.active, isTrue);
       expect(keepalive.calls.first.summary,
           const TransferProgressSummary(
-              remainingCount: 1, completedCount: 0, totalCount: 1, percent: 0));
+              remainingCount: 1,
+              completedCount: 0,
+              totalCount: 1,
+              percent: 0,
+              transferredBytes: 0,
+              totalBytes: 200,
+              bytesPerSecond: 0));
 
       gate.complete();
       await _waitForTaskStatus(transfer.queue, TransferTaskStatus.success);
@@ -62,19 +68,87 @@ void main() {
         }
         await Future<void>.delayed(const Duration(milliseconds: 10));
       }
-      // 进度摘要与队列统计一致：百分比按文件数计，字节进度变化不改变摘要。
+      // 数量口径与队列统计一致（百分比按文件数计）；字节账本在入队时
+      // 登记总字节，运行中任务的已传输字节随进度上报进入摘要。
       expect(
         keepalive.calls
             .where((call) => call.active)
             .every((call) =>
-                call.summary ==
-                const TransferProgressSummary(
-                    remainingCount: 1,
-                    completedCount: 0,
-                    totalCount: 1,
-                    percent: 0)),
+                call.summary != null &&
+                call.summary!.remainingCount == 1 &&
+                call.summary!.completedCount == 0 &&
+                call.summary!.totalCount == 1 &&
+                call.summary!.percent == 0 &&
+                call.summary!.totalBytes == 200 &&
+                call.summary!.transferredBytes >= 0 &&
+                call.summary!.transferredBytes <= 200 &&
+                call.summary!.bytesPerSecond >= 0),
         isTrue,
       );
+    });
+
+    test('批次字节账本在任务登记与结算间推进', () async {
+      final gateA = Completer<void>();
+      final gateB = Completer<void>();
+      final oss = _FakeOssClient()
+        ..downloadGatesByPath['shared/a.bin'] = gateA
+        ..downloadGatesByPath['shared/b.bin'] = gateB;
+      final keepalive = _RecordingKeepalive();
+      final transfer = await _transferStack(oss: oss, keepalive: keepalive);
+      addTearDown(transfer.dispose);
+      final directory = await Directory.systemTemp.createTemp('pdd-byte-ledger-');
+      addTearDown(() => directory.delete(recursive: true));
+
+      transfer.controller.enqueueDownload(
+        const FileItem(
+          path: 'shared/a.bin',
+          name: 'a.bin',
+          isDirectory: false,
+          size: 100,
+        ),
+        targetDirectory: directory.path,
+      );
+      transfer.controller.enqueueDownload(
+        const FileItem(
+          path: 'shared/b.bin',
+          name: 'b.bin',
+          isDirectory: false,
+          size: 300,
+        ),
+        targetDirectory: directory.path,
+      );
+
+      // 两个任务均进入批次后：字节账本按入队大小登记总量 400。
+      await _waitForKeepaliveCall(
+        keepalive,
+        (call) => call.active && call.summary?.totalCount == 2,
+      );
+      final batched = keepalive.calls
+          .lastWhere((call) => call.summary?.totalCount == 2)
+          .summary!;
+      expect(batched.totalBytes, 400);
+      expect(batched.transferredBytes, 0);
+      expect(batched.completedCount, 0);
+      expect(batched.percent, 0);
+
+      // 第一个任务成功结算：字节账本按登记大小记满 100，文件数口径同步 +1。
+      gateA.complete();
+      await _waitForKeepaliveCall(
+        keepalive,
+        (call) => call.active && call.summary?.completedCount == 1,
+      );
+      final settled = keepalive.calls
+          .lastWhere((call) => call.summary?.completedCount == 1)
+          .summary!;
+      expect(settled.totalBytes, 400);
+      expect(settled.transferredBytes, 100);
+      expect(settled.percent, 50);
+
+      // 第二个任务完成后队列转空闲，摘要清空并停止前台服务。
+      gateB.complete();
+      await _waitForKeepaliveCall(keepalive, (call) => !call.active);
+      expect(keepalive.calls.last.active, isFalse);
+      expect(keepalive.calls.last.summary, isNull);
     });
 
     test('取消全部任务后推送 active:false', () async {
@@ -994,6 +1068,10 @@ class _FakeOssClient extends OssClient {
       <({String path, String localPath})>[];
   List<int> downloadResult = const <int>[];
   Completer<void>? downloadGate;
+
+  /// 按对象路径覆盖 [downloadGate]，用于多任务批次中让部分任务先行完成。
+  final Map<String, Completer<void>> downloadGatesByPath =
+      <String, Completer<void>>{};
   Object? downloadToFileError;
   List<(int, int)> progressReports = <(int, int)>[];
   Duration progressInterval = Duration.zero;
@@ -1089,7 +1167,7 @@ class _FakeOssClient extends OssClient {
         await Future<void>.delayed(progressInterval);
       }
     }
-    final gate = downloadGate;
+    final gate = downloadGatesByPath[path] ?? downloadGate;
     if (gate != null) await gate.future;
     if (isCanceled()) throw const TransferCanceledException();
     onProgress(1, 1);

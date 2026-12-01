@@ -15,6 +15,8 @@ import android.os.Bundle
  * 传输保活前台服务（dataSync 类型）：仅承担「保活进程 + 挂进度通知」
  * 单一职责，不含任何传输业务逻辑；传输执行仍完整留在 Flutter 主
  * isolate。由 MethodChannel handler 调用 start/update/stop 控制。
+ * 通知文案（正文、胶囊轮换短文本）与进度百分比均由 Dart 侧构造，
+ * 本服务只负责按平台渲染（Android 16+ Live Updates，低版本标准样式）。
  */
 class TransferKeepaliveService : Service() {
     companion object {
@@ -28,20 +30,20 @@ class TransferKeepaliveService : Service() {
         private const val DONE_CHANNEL_NAME = "传输完成提醒"
         private const val NOTIFICATION_ID = 1001
         private const val DONE_NOTIFICATION_ID = 1002
-        private const val EXTRA_COMPLETED = "completed"
-        private const val EXTRA_TOTAL = "total"
-        private const val EXTRA_PERCENT = "percent"
+        private const val EXTRA_TEXT = "text"
+        private const val EXTRA_SHORT = "short"
+        private const val EXTRA_PROGRESS = "progress"
         private const val TITLE = "正在传输"
 
         private var instance: TransferKeepaliveService? = null
 
         fun isRunning(): Boolean = instance != null
 
-        fun start(context: Context, completed: Int, total: Int, percent: Int) {
+        fun start(context: Context, text: String, short: String, progress: Int) {
             val intent = Intent(context, TransferKeepaliveService::class.java)
-                .putExtra(EXTRA_COMPLETED, completed)
-                .putExtra(EXTRA_TOTAL, total)
-                .putExtra(EXTRA_PERCENT, percent)
+                .putExtra(EXTRA_TEXT, text)
+                .putExtra(EXTRA_SHORT, short)
+                .putExtra(EXTRA_PROGRESS, progress)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {
@@ -50,8 +52,8 @@ class TransferKeepaliveService : Service() {
         }
 
         /** 服务运行中时直接刷新通知；未运行则忽略（队列空闲后不会残留）。 */
-        fun update(completed: Int, total: Int, percent: Int) {
-            instance?.showNotification(completed, total, percent)
+        fun update(text: String, short: String, progress: Int) {
+            instance?.showNotification(text, short, progress)
         }
 
         fun stop(context: Context) {
@@ -129,10 +131,10 @@ class TransferKeepaliveService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val completed = intent?.getIntExtra(EXTRA_COMPLETED, 0) ?: 0
-        val total = intent?.getIntExtra(EXTRA_TOTAL, 0) ?: 0
-        val percent = intent?.getIntExtra(EXTRA_PERCENT, 0) ?: 0
-        showNotification(completed, total, percent)
+        val text = intent?.getStringExtra(EXTRA_TEXT).orEmpty()
+        val short = intent?.getStringExtra(EXTRA_SHORT).orEmpty()
+        val progress = intent?.getIntExtra(EXTRA_PROGRESS, 0) ?: 0
+        showNotification(text, short, progress)
         // 进程被系统回收后不自动重建：下一次传输开始时由 Dart 侧重新启动。
         return START_NOT_STICKY
     }
@@ -144,8 +146,8 @@ class TransferKeepaliveService : Service() {
         stopSelf()
     }
 
-    private fun showNotification(completed: Int, total: Int, percent: Int) {
-        val notification = buildNotification(completed, total, percent)
+    private fun showNotification(text: String, short: String, progress: Int) {
+        val notification = buildNotification(text, short, progress)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIFICATION_ID,
@@ -157,8 +159,7 @@ class TransferKeepaliveService : Service() {
         }
     }
 
-    private fun buildNotification(completed: Int, total: Int, percent: Int): Notification {
-        val text = "已完成 $completed/$total · $percent%"
+    private fun buildNotification(text: String, short: String, progress: Int): Notification {
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
@@ -167,13 +168,18 @@ class TransferKeepaliveService : Service() {
         }
         builder
             .setSmallIcon(R.drawable.ic_stat_cloud_drive)
+            // 品牌色着色（与光亮主题 primary 对齐）：标准状态栏小图标仍由
+            // 系统强制白色剪影渲染，此色供支持着色的渲染方（如 ColorOS
+            // 流体云胶囊插件）使用。
+            .setColor(getColor(R.color.transfer_notification_accent))
             .setContentTitle(TITLE)
-            .setContentText(text)
+            .setContentText(text.ifBlank { TITLE })
             .setOngoing(true)
             .setContentIntent(launchIntent(this))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
             // Android 16 实时更新（Live Updates）：请求系统提升展示，
-            // ColorOS 16 将其渲染为刘海位置的流体云胶囊。
+            // ColorOS 16 将其渲染为刘海位置的流体云胶囊。短文本由 Dart
+            // 侧按周期轮换（数量视角/字节视角），进度条按字节口径推进。
             builder.setExtras(
                 Bundle().apply {
                     putBoolean("android.requestPromotedOngoing", true)
@@ -181,12 +187,12 @@ class TransferKeepaliveService : Service() {
             )
             builder.setStyle(
                 Notification.ProgressStyle()
-                    .setProgress(percent)
+                    .setProgress(progress)
                     .setStyledByProgress(true),
             )
-            builder.setShortCriticalText("$completed/$total · $percent%")
+            builder.setShortCriticalText(short.ifBlank { text.ifBlank { TITLE } })
         } else {
-            builder.setProgress(100, percent, false)
+            builder.setProgress(100, progress, false)
         }
         return builder.build()
     }
