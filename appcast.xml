@@ -6,6 +6,16 @@
     <description>私域网盘 macOS 客户端 Sparkle 更新清单</description>
     <language>zh-cn</language>
     <item>
+      <title>私域网盘 macOS v1.0.27</title>
+      <link>https://github.com/littlefisher666/private-domain-drive-client/releases/tag/macos/v1.0.27</link>
+      <sparkle:version>108</sparkle:version>
+      <sparkle:shortVersionString>1.0.27</sparkle:shortVersionString>
+      <pubDate>Tue, 01 Dec 2026 01:23:11 +0000</pubDate>
+      <description sparkle:format="markdown">### 新功能
+- 传输通知增加速度与字节进度三视角轮换（transfer）</description>
+      <enclosure url="https://private-domain-drive.oss-cn-hangzhou.aliyuncs.com/releases/macos/1.0.27/private-domain-drive-macos-v1.0.27.zip" length="26200384" type="application/zip" sparkle:edSignature="UXDy508M91cdd1+P4sqx12miM6n5Ho8Wa7oEUXZFlQ5DpZdZ8TkhIqaPnn+CVDQNTlaK1vKruybfGoXHXEeeAg==" />
+    </item>
+    <item>
       <title>私域网盘 macOS v1.0.26</title>
       <link>https://github.com/littlefisher666/private-domain-drive-client/releases/tag/macos/v1.0.26</link>
       <sparkle:version>107</sparkle:version>
